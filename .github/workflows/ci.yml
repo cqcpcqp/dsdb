@@ -1,0 +1,111 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  SQLITE_VERSION: "3.54.0"
+  # oracle 对照测试强制要求固定版本 sqlite3 存在；缺失/版本不符必须失败，不能 skip。
+  DSDB_REQUIRE_SQLITE: "1"
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - macos-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          # go.mod 中的 `go 1.26.4` 是唯一版本来源；CI 不另写一份。
+          go-version-file: go.mod
+          cache: false
+
+      - name: Verify Go version matches go.mod
+        run: |
+          set -eu
+          want=$(awk '$1 == "go" { print $2; exit }' go.mod)
+          got=$(go env GOVERSION)
+          echo "go.mod=$want GOVERSION=$got"
+          if [ "$got" != "go$want" ]; then
+            echo "Go 版本不符：期望 go$want，实际 $got" >&2
+            exit 1
+          fi
+          go version
+
+      - name: Cache Go build cache and module cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/Library/Caches/go-build
+            ~/go/pkg/mod
+          key: go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum') }}
+          restore-keys: |
+            go-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Cache SQLite source and binary
+        id: sqlite-cache
+        uses: actions/cache@v4
+        with:
+          # 安装脚本的全部产物都在 <repo>/.tools/sqlite 下：压缩包、解压源码、bin/sqlite3、戳文件。
+          path: .tools/sqlite
+          key: sqlite-${{ runner.os }}-${{ runner.arch }}-${{ env.SQLITE_VERSION }}-${{ hashFiles('scripts/install-sqlite.sh') }}
+
+      - name: Install fixed SQLite 3.54.0
+        id: sqlite
+        run: |
+          set -eu
+          if [ "${{ steps.sqlite-cache.outputs.cache-hit }}" = "true" ]; then
+            echo "SQLite cache hit; install script will verify and skip rebuild."
+          fi
+          # 缓存命中时脚本自行校验已装二进制并跳过；未命中/缓存损坏时下载、校验 SHA-256、编译。
+          BIN=$(sh scripts/install-sqlite.sh)
+          echo "sqlite3=$BIN" >> "$GITHUB_OUTPUT"
+          # 后续步骤（go vet/test）通过 $DSDB_SQLITE3 读取该绝对路径。
+          echo "DSDB_SQLITE3=$BIN" >> "$GITHUB_ENV"
+          printf 'DSDB_SQLITE3=%s\n' "$BIN"
+
+      - name: Smoke-check SQLite
+        run: |
+          set -eu
+          test -x "$DSDB_SQLITE3"
+          ver=$("$DSDB_SQLITE3" -version)
+          echo "$ver"
+          want="$SQLITE_VERSION"
+          got=${ver%% *}
+          if [ "$got" != "$want" ]; then
+            echo "SQLite 版本不符：期望 $want，实际 $got" >&2
+            exit 1
+          fi
+          "$DSDB_SQLITE3" :memory: "SELECT 1;" >/dev/null
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: go test
+        run: go test -count=1 ./...
+
+      - name: go test -race
+        run: go test -race -count=1 ./...
+
+      - name: go test -cover
+        run: go test -cover -count=1 ./...

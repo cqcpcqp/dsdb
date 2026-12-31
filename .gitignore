@@ -1,0 +1,6 @@
+# Local tool installs (e.g. pinned sqlite3 used by the oracle)
+/.tools/
+
+# Go build/test artifacts
+*.test
+coverage.out
